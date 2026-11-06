@@ -13,6 +13,12 @@ import numpy as np
 import pickle
 import sys
 import redis
+from frame_identity import (
+    new_lineage,
+    predecessor_acceptable,
+    publish_state,
+    read_predecessor,
+)
 
 # Initialize logging with clear format
 logging.basicConfig(
@@ -33,6 +39,8 @@ redis_host = os.environ.get("REDIS_ADDR", "128.110.218.15")
 # redis_host = "128.110.217.193"
 redis_port = 6379
 redis_password = None  # Add password if your Redis requires authentication
+run_id = os.environ.get("RUN_ID", "")
+logging.info("trajectory RUN_ID=%s", run_id or "(none)")
 
 # Initialize Redis client
 redis_client = redis.Redis(
@@ -58,8 +66,32 @@ def get_size_kb(obj):
         # Fallback to sys.getsizeof if pickle fails
         return sys.getsizeof(obj) / 1024.0
 
+# The of-watchdog hard timeout in this image is 10s and it does not log a call id.
+# The predecessor wait finishes first so a miss can return HTTP 400 before that kill.
+# HTTP 400 is not retried by fecore. HTTP 500 and a killed connection are.
+PREDECESSOR_WAIT_SECONDS = 8
+WATCHDOG_HARD_TIMEOUT_SECONDS = 10
+
+
+def polling_redis_client():
+    """Poll predecessor keys on a connection that is not subscribed.
+
+    Frame 420's 92 GETs returned nil without raising. Replaying that loop
+    against a present key returns the value, so a separate connection is
+    not treated as the fix for those replies. Publication rules below are.
+    """
+    return redis.Redis(
+        host=redis_host,
+        port=redis_port,
+        password=redis_password,
+        socket_timeout=2,
+        socket_connect_timeout=2,
+        decode_responses=False,
+    )
+
+
 # Enhanced Redis helper functions for ordered processing
-def store_frame_state(camera_id, frame_id, obj):
+def store_frame_state(camera_id, frame_id, obj, pred_frame, lineage, init):
     """Store state for a specific camera and frame"""
     
     store_metrics = {
@@ -79,34 +111,55 @@ def store_frame_state(camera_id, frame_id, obj):
         store_metrics["pickle_time"] = (time.time() - pickle_start) * 1000  # Convert to ms
         store_metrics["serialized_size"] = len(serialized_obj)
         
-        # Store using camera_id:frame_id as key
-        key = f"incamera:{camera_id}:{frame_id}"
-        
-        # Time the Redis operations
+        # Time the Redis operations. Identity, not size, decides publication.
         redis_start = time.time()
-        # Store the state
-        result = redis_client.set(key, serialized_obj)
-        # Additionally, update a pointer to the latest frame
-        redis_client.set(f"incamera:{camera_id}:latest", str(frame_id))
-        store_metrics["memory_write_time"] = (time.time() - redis_start) * 1000  # Convert to ms
-        
-        return result, len(serialized_obj), store_metrics
+        published, reason = publish_state(
+            redis_client, run_id, camera_id, frame_id, serialized_obj, pred_frame, lineage, init
+        )
+        store_metrics["publish_reason"] = reason
+        if published:
+            latest = f"incamera:{run_id}:{camera_id}:latest" if run_id else f"incamera:{camera_id}:latest"
+            redis_client.set(latest, str(frame_id))
+        store_metrics["memory_write_time"] = (time.time() - redis_start) * 1000
+        if not published:
+            logging.error(
+                "refusing publication camera=%s frame=%s lineage=%s reason=%s",
+                camera_id, frame_id, lineage, reason,
+            )
+            return False, 0, store_metrics
+        return True, len(serialized_obj), store_metrics
     except Exception as e:
         logging.error(f"Redis storage error: {e}")
         raise
 
-def get_previous_frame_state(camera_id, current_frame_id, max_wait_seconds=10):
+def _load_predecessor(serialized_obj, retrieval_metrics, prev_frame_id, how):
+    deserialization_start = time.time()
+    obj = pickle.loads(serialized_obj)
+    retrieval_metrics["deserialization_time"] = (time.time() - deserialization_start) * 1000
+    size = len(serialized_obj)
+    if how == "immediate":
+        retrieval_metrics["already_available"] = 1
+        logging.info(
+            "Previous frame %s was immediately available (%d bytes)",
+            prev_frame_id, size,
+        )
+    else:
+        retrieval_metrics["key_found_after_wait"] = 1
+        logging.info(
+            "Previous frame %s became available (%d bytes)",
+            prev_frame_id, size,
+        )
+    return obj, size, retrieval_metrics
+
+
+def get_previous_frame_state(camera_id, current_frame_id, max_wait_seconds=PREDECESSOR_WAIT_SECONDS):
     """
     Get state from the previous frame, waiting if necessary.
-    
-    Args:
-        camera_id: Camera identifier
-        current_frame_id: Current frame ID
-        max_wait_seconds: Maximum time to wait for previous frame, default 10 seconds
-        
-    Returns:
-        (retrieved_object, size_in_bytes)
+
+    The wait is shorter than the watchdog hard timeout so a miss returns to
+    the caller instead of being killed. A miss does not create a trajectory.
     """
+    poller = None
     try:
         retrieval_metrics = {
             "initial_check_time": 0,
@@ -117,97 +170,90 @@ def get_previous_frame_state(camera_id, current_frame_id, max_wait_seconds=10):
             "wait_cycles": 0,
             "key_found_after_wait": 0,
             "timed_out": 0,
-            "deserialization_time": 0.0
+            "deserialization_time": 0.0,
         }
-        
-        # Calculate the previous frame ID
+
         prev_frame_id = int(current_frame_id) - 1
-        
-        # For frame 0 or frame 1, there's no previous state to retrieve
+
+        # Frame 0 and frame 1 have no predecessor. Both start empty by design.
         if prev_frame_id <= 0:
             logging.info(f"No previous state expected for first frame of camera {camera_id}")
-            return None, 0, retrieval_metrics
-            
-        # Key for the previous frame's state
+            return None, 0, retrieval_metrics, None
+
         key = f"incamera:{camera_id}:{prev_frame_id}"
-        
-        # First, check if it's already available
+        poller = polling_redis_client()
+        retrieval_metrics["nil_replies"] = 0
+        retrieval_metrics["rejected_identity"] = 0
+
+        def consider(how):
+            payload, ident, get_class, decision = read_predecessor(poller, run_id, camera_id, prev_frame_id)
+            if get_class == "missing":
+                retrieval_metrics["nil_replies"] += 1
+            elif get_class == "error":
+                logging.warning("predecessor GET error for %s", key)
+            if decision == "ok":
+                retrieval_metrics["lineage_id"] = ident["lineage"]
+                retrieval_metrics["pred_frame"] = ident["pred_frame"]
+                retrieval_metrics["initialized"] = 1 if ident["init"] else 0
+                loaded = _load_predecessor(payload, retrieval_metrics, prev_frame_id, how)
+                return loaded[0], loaded[1], loaded[2], ident
+            if decision not in ("missing", "empty"):
+                retrieval_metrics["rejected_identity"] += 1
+                logging.warning(
+                    "predecessor %s for camera %s rejected: %s",
+                    prev_frame_id, camera_id, decision,
+                )
+            return None
+
         initial_check_start = time.time()
-        serialized_obj = redis_client.get(key)
-        retrieval_metrics["initial_check_time"] = (time.time() - initial_check_start) * 1000  # ms
-        logging.debug(f"Initial check time: {retrieval_metrics['initial_check_time']:.2f}ms")
-        
-        if serialized_obj:
-            logging.info(f"Previous frame {prev_frame_id} was immediately available")
-            deserialization_start = time.time()
-            obj = pickle.loads(serialized_obj)
-            retrieval_metrics["deserialization_time"] = (time.time() - deserialization_start) * 1000
-            size = len(serialized_obj)
-            retrieval_metrics["already_available"] = 1
-            return obj, size, retrieval_metrics
-            
-        # If not available, use Redis keyspace notifications to wait for it
-        # Create a Redis pubsub object
-        pubsub_setup_start = time.time()
-        pubsub = redis_client.pubsub()
-        
-        # Subscribe to keyspace notifications for this key
-        notification_key = f"__keyspace@0__:{key}"
-        pubsub.subscribe(notification_key)
-        
-        # Enable keyspace notifications if not already enabled
-        redis_client.config_set('notify-keyspace-events', 'KA')
-        retrieval_metrics["pubsub_setup_time"] = (time.time() - pubsub_setup_start) * 1000  # ms
-        logging.debug(f"PubSub setup time: {retrieval_metrics['pubsub_setup_time']:.2f}ms")
-            
-        logging.info(f"Waiting for previous frame {prev_frame_id} for camera {camera_id} (max {max_wait_seconds}s)")
-        
-        # Wait for the key to be created (with timeout)
-        waiting_start = time.time()
+        found = consider("immediate")
+        retrieval_metrics["initial_check_time"] = (time.time() - initial_check_start) * 1000
+        if found:
+            return found
+
+        logging.info(
+            "Waiting for previous frame %s for camera %s key=%s "
+            "predecessor_wait=%ss watchdog_hard=%ss logical_frame=%s jpeg_index=%s",
+            prev_frame_id, camera_id, key, max_wait_seconds,
+            WATCHDOG_HARD_TIMEOUT_SECONDS, current_frame_id, int(current_frame_id) % 100,
+        )
+
         wait_start = time.time()
-        serial_obj = None
         while time.time() - wait_start < max_wait_seconds:
             retrieval_metrics["wait_cycles"] += 1
-            message = pubsub.get_message(timeout=0.1)
-            if message and message['type'] == 'message' and message['data'] == b'set':
-                # Key was created, retrieve it
-                retrieval_metrics["waiting_time"] = (time.time() - waiting_start) * 1000  # ms
-                final_retrieval_start = time.time()
-                serialized_obj = redis_client.get(key)
-                retrieval_metrics["final_retrieval_time"] = (time.time() - final_retrieval_start) * 1000  # ms
-            else:
-                final_retrieval_start = time.time()
-                serialized_obj = redis_client.get(key)
-                if serialized_obj:
-                    retrieval_metrics["final_retrieval_time"] = (time.time() - final_retrieval_start) * 1000  # ms
-                    retrieval_metrics["waiting_time"] = (time.time() - waiting_start - retrieval_metrics["final_retrieval_time"]/1000) * 1000  # ms
-                
-            if serialized_obj:
-                deserialization_start = time.time()
-                obj = pickle.loads(serialized_obj)
-                retrieval_metrics["deserialization_time"] = (time.time() - deserialization_start) * 1000
-                size = len(serialized_obj)
-                wait_time = time.time() - wait_start
-                logging.info(f"Previous frame {prev_frame_id} became available after {wait_time:.2f}s")
-                retrieval_metrics["key_found_after_wait"] = 1
-                pubsub.unsubscribe()
-                
-                logging.debug(f"Full retrieval metrics: {retrieval_metrics}")
-                return obj, size, retrieval_metrics
-            
-        
-        # If we get here, we timed out waiting
-        pubsub.unsubscribe()
-        retrieval_metrics["waiting_time"] = (time.time() - waiting_start) * 1000  # ms
+            time.sleep(0.05)
+            try:
+                found = consider("wait")
+            except redis.exceptions.TimeoutError:
+                logging.warning("predecessor GET timed out for %s; opening a new connection", key)
+                try:
+                    poller.close()
+                except Exception:
+                    pass
+                poller = polling_redis_client()
+                continue
+            if found:
+                retrieval_metrics["waiting_time"] = (time.time() - wait_start) * 1000
+                return found
+
+        retrieval_metrics["waiting_time"] = (time.time() - wait_start) * 1000
         retrieval_metrics["timed_out"] = 1
-        logging.warning(f"Timed out waiting for previous frame {prev_frame_id} for camera {camera_id}")
-        
-        logging.debug(f"Timed out retrieval metrics: {retrieval_metrics}")
-        return None, 0, retrieval_metrics
-        
+        logging.warning(
+            "Timed out waiting for previous frame %s for camera %s key=%s after %.0fms nil_replies=%s rejected_identity=%s",
+            prev_frame_id, camera_id, key, retrieval_metrics["waiting_time"],
+            retrieval_metrics["nil_replies"], retrieval_metrics["rejected_identity"],
+        )
+        return None, 0, retrieval_metrics, None
+
     except Exception as e:
         logging.error(f"Redis retrieval error: {e}")
         raise
+    finally:
+        if poller is not None:
+            try:
+                poller.close()
+            except Exception:
+                pass
 
 '''
 def clean_old_states(camera_id, current_frame_id, keep_frames=5):
@@ -308,7 +354,10 @@ def handle(req, context):
         # Safe frame_id conversion
         try:
             frame_id = int(input_data.get('frame_id'))
-            logging.info(f"Processing frame {frame_id} for camera {camera_id}")
+            logging.info(
+                "Processing logical_frame=%s camera=%s jpeg_index=%s",
+                frame_id, camera_id, frame_id % 100,
+            )
         except (ValueError, TypeError) as e:
             logging.error("Invalid frame_id: %s", str(e))
             return {
@@ -382,7 +431,7 @@ def handle(req, context):
         
         # Retrieve the VehicleTracking object from the previous frame
         start_download_time = time.time()
-        retrieved_vt, size_bytes, retrieval_details = get_previous_frame_state(camera_id, frame_id)
+        retrieved_vt, size_bytes, retrieval_details, pred_ident = get_previous_frame_state(camera_id, frame_id)
         retrieved_size_kb = size_bytes / 1024.0
         end_download_time = time.time()
         download_time = end_download_time - start_download_time
@@ -409,6 +458,50 @@ def handle(req, context):
                              f"Wait time: {retrieval_details.get('waiting_time', 0):.2f}ms")
 
         logging.info(f"State retrieval time: {download_time:.6f} seconds")
+
+        # A missed predecessor must not become a new trajectory. HTTP 400 is
+        # forwarded by fecore and is not retried, so this attempt cannot be
+        # turned into a second writer. The watchdog is 10s; this returns at 8s.
+        if frame_id > 1 and (retrieval_details.get("timed_out") or pred_ident is None):
+            logging.error(
+                "predecessor_unavailable camera=%s logical_frame=%s prev=%s; not storing",
+                camera_id, frame_id, frame_id - 1,
+            )
+            return {
+                "statusCode": 400,
+                "body": json.dumps({
+                    "error": "predecessor_unavailable",
+                    "camera_id": camera_id,
+                    "frame_id": frame_id,
+                    "prev_frame_id": frame_id - 1,
+                    "timed_out": 1,
+                }),
+            }
+
+        if frame_id <= 1:
+            lineage_id = new_lineage()
+            frame_init = True
+            pred_frame = -1
+        else:
+            acceptable, why = predecessor_acceptable(pred_ident, camera_id, frame_id - 1)
+            if not acceptable:
+                logging.error(
+                    "predecessor rejected camera=%s frame=%s reason=%s; not storing",
+                    camera_id, frame_id, why,
+                )
+                return {
+                    "statusCode": 400,
+                    "body": json.dumps({
+                        "error": "predecessor_unavailable",
+                        "camera_id": camera_id,
+                        "frame_id": frame_id,
+                        "prev_frame_id": frame_id - 1,
+                        "reason": why,
+                    }),
+                }
+            lineage_id = pred_ident["lineage"]
+            frame_init = False
+            pred_frame = frame_id - 1
 
         # --- TIMING: Image decoding ---
         decode_start = time.time()
@@ -497,7 +590,24 @@ def handle(req, context):
         start_upload_time = time.time()
         
         # Store the current frame's state
-        success, size_bytes, store_metrics = store_frame_state(camera_id, frame_id, current_vt)
+        success, size_bytes, store_metrics = store_frame_state(
+            camera_id, frame_id, current_vt, pred_frame, lineage_id, frame_init
+        )
+        if not success:
+            reason = store_metrics.get("publish_reason", "refused")
+            status_code = 409 if reason == "conflict" else 400
+            return {
+                "statusCode": status_code,
+                "body": json.dumps({
+                    "error": "publication_refused",
+                    "camera_id": camera_id,
+                    "frame_id": frame_id,
+                    "lineage_id": lineage_id,
+                    "pred_frame": pred_frame,
+                    "initialized": frame_init,
+                    "reason": reason,
+                }),
+            }
         metrics["store_details"] = store_metrics
         stored_size_kb = size_bytes / 1024.0
             
@@ -533,6 +643,10 @@ def handle(req, context):
         response_data["stored_size_kb"] = stored_size_kb
         response_data["processing_time"] = latency
         response_data["storage_type"] = "redis"
+        response_data["lineage_id"] = lineage_id
+        response_data["pred_frame"] = pred_frame
+        response_data["initialized"] = frame_init
+        response_data["logical_frame"] = frame_id
         
         # Add detailed metrics correctly structured
         metrics["timings"]["response_prep"] = time.time() - response_start

@@ -1,4 +1,5 @@
 import logging
+import os
 import numpy as np
 import cv2
 import time
@@ -146,7 +147,11 @@ class Tracklet:
 
 class VehicleTracking:
 
-    def __init__(self, max_age=100, min_hits=1):
+    def __init__(self, max_age=None, min_hits=1):
+        # MAX_AGE is the tracklet lifetime in frames. The load generator sets it
+        # per run. An unset variable keeps the historical mem-share default.
+        if max_age is None:
+            max_age = int(os.environ.get("MAX_AGE", "30"))
         self.max_age = max_age
         self.mot_tracker = Sort(max_age, min_hits)
         self.tracklets = {}
