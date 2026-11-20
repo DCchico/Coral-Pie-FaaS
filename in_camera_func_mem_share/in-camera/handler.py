@@ -31,10 +31,10 @@ vt = None
 # Identity of the last trajectory this process committed. Direct reuse reads it.
 committed_ident = None
 
-# State proxy configuration
-STATE_PROXY_TIMEOUT = int(os.environ.get("STATE_PROXY_TIMEOUT", "10"))
-# A miss must return before the 10s watchdog kills the HTTP response.
-PREDECESSOR_WAIT_SECONDS = 8
+# State proxy configuration. The remote GET must outlive the predecessor wait
+# and finish before the 90s watchdog. Defaults are the common Track budget.
+STATE_PROXY_TIMEOUT = int(os.environ.get("STATE_PROXY_TIMEOUT", "70"))
+PREDECESSOR_WAIT_SECONDS = int(os.environ.get("PREDECESSOR_WAIT_SECONDS", "60"))
 IDENT_KEY = "__trajectory_ident__"
 
 def new_lineage():

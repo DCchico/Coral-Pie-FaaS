@@ -69,7 +69,7 @@ def get_size_kb(obj):
 # The of-watchdog hard timeout in this image is 10s and it does not log a call id.
 # The predecessor wait finishes first so a miss can return HTTP 400 before that kill.
 # HTTP 400 is not retried by fecore. HTTP 500 and a killed connection are.
-PREDECESSOR_WAIT_SECONDS = 8
+PREDECESSOR_WAIT_SECONDS = int(os.environ.get("PREDECESSOR_WAIT_SECONDS", "60"))
 WATCHDOG_HARD_TIMEOUT_SECONDS = 10
 
 
@@ -156,8 +156,8 @@ def get_previous_frame_state(camera_id, current_frame_id, max_wait_seconds=PREDE
     """
     Get state from the previous frame, waiting if necessary.
 
-    The wait is shorter than the watchdog hard timeout so a miss returns to
-    the caller instead of being killed. A miss does not create a trajectory.
+    The wait is the common 60s predecessor budget and is shorter than the 90s
+    watchdog. A miss does not create a trajectory.
     """
     poller = None
     try:
