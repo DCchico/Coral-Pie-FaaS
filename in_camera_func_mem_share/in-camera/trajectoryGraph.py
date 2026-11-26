@@ -35,7 +35,9 @@ class TrajectoryGraph:
     def __init__( self ):
         self.b = Bindings()
         self.graph = Graph()
-        janus_addr = os.environ.get("JANUS_ADDR", "128.110.217.91")
+        janus_addr = os.environ.get("JANUS_ADDR")
+        if not janus_addr:
+            raise RuntimeError("JANUS_ADDR is unset; refusing a stale default address")
         
         # Import the proper serializer
         from gremlin_python.driver.serializer import GraphSONMessageSerializer
@@ -50,7 +52,7 @@ class TrajectoryGraph:
             'g',
             message_serializer=serializer
         )
-        self.g = self.graph.traversal().withRemote(self.connection)
+        self.g = traversal().withRemote(self.connection)
         logging.info(f"Connected to JanusGraph at {janus_addr} using GraphSON serializer")
     
     def addDetection(self, vehId, camId, timestamp, index):
