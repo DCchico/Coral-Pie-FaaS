@@ -1,7 +1,7 @@
 scipy
 opencv-python
 filterpy
-gremlinpython
+gremlinpython==3.7.3
 minio
 jsonpickle
 numpy
