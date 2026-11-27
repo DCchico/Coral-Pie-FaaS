@@ -1,6 +1,6 @@
 ARG PYTHON_VERSION=3.11
 FROM --platform=${TARGETPLATFORM:-linux/amd64} ghcr.io/openfaas/of-watchdog:0.9.10 as watchdog
-FROM --platform=${TARGETPLATFORM:-linux/amd64} python:${PYTHON_VERSION}-buster as build
+FROM --platform=${TARGETPLATFORM:-linux/amd64} python:3.11-slim@sha256:61e01f72680f86a5279ad510818ab7b2ee9f049822589d4e34e33e044360356c as build
 
 COPY --from=watchdog /fwatchdog /usr/bin/fwatchdog
 RUN chmod +x /usr/bin/fwatchdog
@@ -24,7 +24,7 @@ WORKDIR /home/app/
 COPY --chown=app:app index.py           .
 COPY --chown=app:app requirements.txt   .
 USER root
-RUN apt-get install -y libgl1-mesa-glx
+RUN apt-get update && apt-get install -y --no-install-recommends libgl1 libglib2.0-0 libgomp1 && rm -rf /var/lib/apt/lists/*
 RUN pip install --no-cache-dir -r requirements.txt
 
 # Build the function directory and install any user-specified components
@@ -58,4 +58,9 @@ ENV upstream_url="http://127.0.0.1:5000"
 
 HEALTHCHECK --interval=5s CMD [ -e /tmp/.lock ] || exit 1
 
+ENV exec_timeout=90s
+ENV read_timeout=90s
+ENV write_timeout=90s
+ENV PREDECESSOR_WAIT_SECONDS=60
+ENV STATE_PROXY_TIMEOUT=70
 CMD ["fwatchdog"]
