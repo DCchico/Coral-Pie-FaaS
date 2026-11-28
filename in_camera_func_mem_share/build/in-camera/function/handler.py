@@ -633,8 +633,19 @@ def handle(req, context):
         state_mode = req.headers.get('state-location', 'shared_memory')
         dependent_state_mode = req.headers.get('dependent-state-location', '')
     
-    # Start total time measurement
+    # Start total time measurement. The provider stamps accept before it
+    # waits for a replica. The difference is provider queue, dial, and
+    # watchdog time up to this line. A missing header stays omitted.
     total_start_time = time.time()
+    handler_start_ns = time.time_ns()
+    provider_accept_ns = None
+    if hasattr(req, 'headers'):
+        raw_accept = req.headers.get('X-Provider-Accept-Realtime-Ns')
+        if raw_accept not in (None, ""):
+            try:
+                provider_accept_ns = int(str(raw_accept).strip())
+            except (TypeError, ValueError):
+                provider_accept_ns = None
     pre_state_start_time = time.time()
     
     # Initialize monitoring metrics (will calculate at the end)
@@ -1198,6 +1209,13 @@ def handle(req, context):
             monitoring_metrics["state_handling"]["level"] = "L2"
         elif storage_type == "redis":
             monitoring_metrics["state_handling"]["level"] = "L3"
+
+        monitoring_metrics["handler_start_realtime_ns"] = str(handler_start_ns)
+        if provider_accept_ns is not None:
+            delta_ns = handler_start_ns - provider_accept_ns
+            if delta_ns >= 0:
+                monitoring_metrics["provider_accept_realtime_ns"] = str(provider_accept_ns)
+                monitoring_metrics["provider_to_handler_s"] = delta_ns / 1e9
 
         # Metrics are simple types, only need one conversion
         metrics_json = json.dumps(monitoring_metrics)
