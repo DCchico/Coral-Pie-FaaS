@@ -16,6 +16,8 @@ from multiprocessing import shared_memory
 import struct
 import posix_ipc  # Add this import at the top
 import requests
+import uuid
+from frame_identity import trajectory_action
 
 # Initialize logging with clear format
 logging.basicConfig(
@@ -27,9 +29,51 @@ logging.basicConfig(
 # Global variables for initialization
 tgraph = None
 vt = None
+# Identity of the last trajectory this process committed. Direct reuse reads it.
+committed_ident = None
 
-# State proxy configuration
-STATE_PROXY_TIMEOUT = int(os.environ.get("STATE_PROXY_TIMEOUT", "10"))
+# State proxy configuration. The remote GET must outlive the predecessor wait
+# and finish before the 90s watchdog. Defaults are the common Track budget.
+STATE_PROXY_TIMEOUT = int(os.environ.get("STATE_PROXY_TIMEOUT", "70"))
+PREDECESSOR_WAIT_SECONDS = int(os.environ.get("PREDECESSOR_WAIT_SECONDS", "60"))
+IDENT_KEY = "__trajectory_ident__"
+
+def new_lineage():
+    return uuid.uuid4().hex
+
+
+def format_ident(camera_id, frame_id, pred_frame, lineage, init):
+    return f"{camera_id}|{int(frame_id)}|{int(pred_frame)}|{lineage}|{1 if init else 0}"
+
+
+def parse_ident(text):
+    if not text or not isinstance(text, str):
+        return None
+    parts = text.split("|")
+    if len(parts) != 5 or not parts[3]:
+        return None
+    try:
+        return {
+            "camera": parts[0],
+            "frame": int(parts[1]),
+            "pred": int(parts[2]),
+            "lineage": parts[3],
+            "init": parts[4] == "1",
+        }
+    except ValueError:
+        return None
+
+
+def pack_state(obj, ident):
+    return pickle.dumps({IDENT_KEY: ident, "obj": obj})
+
+
+def unpack_state(data):
+    obj = pickle.loads(data)
+    if isinstance(obj, dict) and IDENT_KEY in obj and "obj" in obj:
+        return obj["obj"], obj[IDENT_KEY]
+    return obj, None
+
 
 # Function to get size of object in KB
 def get_size_kb(obj):
@@ -67,9 +111,9 @@ def parse_remote_info(dependent_state_mode):
 # redis_client = redis.Redis(...)
 camera_states = {}  # Dictionary to track shared memory states by camera
 
-def store_frame_state(camera_id, frame_id, tracking_obj, mode="shared_memory", remote_host=None, remote_port=None):
+def store_frame_state(camera_id, frame_id, tracking_obj, mode="shared_memory", remote_host=None, remote_port=None, ident=None):
     """Store state for a specific camera and frame"""
-    global camera_states, vt
+    global camera_states, vt, committed_ident
     
     store_metrics = {
         "pickle_time": 0.0,
@@ -83,6 +127,8 @@ def store_frame_state(camera_id, frame_id, tracking_obj, mode="shared_memory", r
     
     if mode == "direct":
         vt = tracking_obj
+        if ident:
+            committed_ident = ident
         return True, 0, store_metrics
     
     elif mode == "remote" and remote_host and remote_port:
@@ -91,7 +137,7 @@ def store_frame_state(camera_id, frame_id, tracking_obj, mode="shared_memory", r
             # Serialize the object locally
             store_metrics["obj_size_before"] = sys.getsizeof(tracking_obj)
             pickle_start = time.time()
-            serialized_data = pickle.dumps(tracking_obj)
+            serialized_data = pack_state(tracking_obj, ident)
             store_metrics["pickle_time"] = (time.time() - pickle_start) * 1000
             store_metrics["serialized_size"] = len(serialized_data)
             
@@ -113,6 +159,8 @@ def store_frame_state(camera_id, frame_id, tracking_obj, mode="shared_memory", r
             result = response.json()
             if result.get("success"):
                 logging.info(f"Successfully stored state remotely via {remote_host}:{remote_port}")
+                if ident:
+                    committed_ident = ident
                 return True, len(serialized_data), store_metrics
             else:
                 logging.error(f"Remote store failed: {result.get('error', 'Unknown error')}")
@@ -216,7 +264,7 @@ def store_frame_state(camera_id, frame_id, tracking_obj, mode="shared_memory", r
         # Your existing metrics and serialization code
         store_metrics["obj_size_before"] = sys.getsizeof(tracking_obj)
         pickle_start = time.time()
-        serialized = pickle.dumps(tracking_obj)
+        serialized = pack_state(tracking_obj, ident)
         store_metrics["pickle_time"] = (time.time() - pickle_start) * 1000
 
         state_size = len(serialized)
@@ -238,6 +286,8 @@ def store_frame_state(camera_id, frame_id, tracking_obj, mode="shared_memory", r
         store_metrics["semaphore_value_before_release"] = sem.value
         sem.release()
         store_metrics["semaphore_value_after_release"] = sem.value
+        if ident:
+            committed_ident = ident
 
         return True, state_size, store_metrics
 
@@ -245,9 +295,9 @@ def store_frame_state(camera_id, frame_id, tracking_obj, mode="shared_memory", r
         logging.error(f"Error storing frame state: {e}")
         return False, 0, {"error": str(e)}
 
-def get_previous_frame_state(camera_id, frame_id, mode="shared_memory", dependent_mode="", max_wait_seconds=10, remote_host=None, remote_port=None):
+def get_previous_frame_state(camera_id, frame_id, mode="shared_memory", dependent_mode="", max_wait_seconds=PREDECESSOR_WAIT_SECONDS, remote_host=None, remote_port=None):
     """Get state from the previous frame"""
-    global camera_states, vt
+    global camera_states, vt, committed_ident
     
     # Default metrics structure
     retrieval_metrics = {
@@ -261,11 +311,15 @@ def get_previous_frame_state(camera_id, frame_id, mode="shared_memory", dependen
     }
     
     if mode == "direct" and dependent_mode == "direct":
+        retrieval_metrics["reused_live_object"] = 1
+        retrieval_metrics["predecessor_ident"] = committed_ident
         return vt, 0, retrieval_metrics
     
     elif mode == "remote" and remote_host and remote_port:
         retrieval_metrics["remote_operation"] = True
         if dependent_mode == "direct":
+            retrieval_metrics["reused_live_object"] = 1
+            retrieval_metrics["predecessor_ident"] = committed_ident
             return vt, 0, retrieval_metrics
         
         try:
@@ -288,7 +342,8 @@ def get_previous_frame_state(camera_id, frame_id, mode="shared_memory", dependen
                 # Deserialize locally
                 deserialization_start = time.time()
                 serialized_data = base64.b64decode(result["data"])
-                obj = pickle.loads(serialized_data)
+                obj, ident = unpack_state(serialized_data)
+                retrieval_metrics["predecessor_ident"] = ident
                 retrieval_metrics["deserialization_time"] = (time.time() - deserialization_start) * 1000
                 retrieval_metrics["already_available"] = 1
                 
@@ -308,7 +363,7 @@ def get_previous_frame_state(camera_id, frame_id, mode="shared_memory", dependen
             # Try to open previous frame's semaphore with retries
             sem_prev_name = f"/vt_{camera_id}_{frame_id-1}_sem"
             wait_start = time.time()
-            sema_creation_timeout = 10  # 10 seconds timeout for semaphore creation
+            sema_creation_timeout = max_wait_seconds
             
             while (time.time() - wait_start) < max_wait_seconds:
                 try:
@@ -410,6 +465,8 @@ def get_previous_frame_state(camera_id, frame_id, mode="shared_memory", dependen
             return None, 0, retrieval_metrics
 
         if dependent_mode == "direct":
+            retrieval_metrics["reused_live_object"] = 1
+            retrieval_metrics["predecessor_ident"] = committed_ident
             return vt, 0, retrieval_metrics
 
         # Get or connect to shared memory
@@ -493,7 +550,8 @@ def get_previous_frame_state(camera_id, frame_id, mode="shared_memory", dependen
         try:
             serialized = bytes(shm.buf[24:24+state_size])
             deserialization_start = time.time()
-            state = pickle.loads(serialized)
+            state, ident = unpack_state(serialized)
+            retrieval_metrics["predecessor_ident"] = ident
             retrieval_metrics["deserialization_time"] = (time.time() - deserialization_start) * 1000
             return state, state_size, retrieval_metrics
         except IndexError as index_error:
@@ -778,7 +836,7 @@ def handle(req, context):
             frame_id,
             mode=state_mode if not is_remote_retrieval else "remote",
             dependent_mode=dependent_state_mode,
-            max_wait_seconds=10,
+            max_wait_seconds=PREDECESSOR_WAIT_SECONDS,
             remote_host=remote_host if is_remote_retrieval else None,
             remote_port=remote_port if is_remote_retrieval else None
         )
@@ -879,8 +937,57 @@ def handle(req, context):
         # --- TIMING: Sort update (tracking) ---
         sort_start = time.time()
         
-        # Use retrieved or create new if not found
-        current_vt = retrieved_vt if retrieved_vt else vt
+        pred_parsed = parse_ident(retrieval_details.get("predecessor_ident") if retrieval_details else None)
+        pred_ident = None
+        if pred_parsed is not None:
+            pred_ident = {
+                "camera": pred_parsed["camera"],
+                "frame": pred_parsed["frame"],
+                "pred_frame": pred_parsed["pred"],
+                "lineage": pred_parsed["lineage"],
+                "init": pred_parsed["init"],
+            }
+        decision = trajectory_action(frame_id, pred_ident, camera_id)
+        if decision["action"] == "unavailable":
+            logging.error(
+                "predecessor unavailable camera=%s frame=%s reason=%s",
+                camera_id, frame_id, decision.get("reason"),
+            )
+            return {
+                "statusCode": 400,
+                "body": json.dumps({
+                    "error": "predecessor_unavailable",
+                    "camera_id": camera_id,
+                    "frame_id": frame_id,
+                    "prev_frame_id": frame_id - 1,
+                    "reason": decision.get("reason"),
+                    "storage_type": state_mode,
+                }),
+            }
+        if decision["action"] == "initialize":
+            lineage_id = new_lineage()
+            pred_frame = -1
+            initialized = True
+            current_vt = VehicleTracking()
+        else:
+            if retrieved_vt is None:
+                logging.error("predecessor object missing camera=%s frame=%s", camera_id, frame_id)
+                return {
+                    "statusCode": 400,
+                    "body": json.dumps({
+                        "error": "predecessor_unavailable",
+                        "camera_id": camera_id,
+                        "frame_id": frame_id,
+                        "prev_frame_id": frame_id - 1,
+                        "reason": "missing_object",
+                        "storage_type": state_mode,
+                    }),
+                }
+            lineage_id = decision["lineage"]
+            pred_frame = decision["pred_frame"]
+            initialized = False
+            current_vt = retrieved_vt
+        frame_ident = format_ident(camera_id, frame_id, pred_frame, lineage_id, initialized)
 
         # Process bboxes for tracking with specific error handling
         trackers = current_vt.sort_update(bboxes)
@@ -935,7 +1042,8 @@ def handle(req, context):
             current_vt,
             mode=storage_mode,
             remote_host=storage_remote_host,
-            remote_port=storage_remote_port
+            remote_port=storage_remote_port,
+            ident=frame_ident,
         )
         store_end_time = time.time()
         stored_size_kb = size_bytes / 1024.0
@@ -1044,6 +1152,9 @@ def handle(req, context):
         response_data["stored_size_kb"] = stored_size_kb
         response_data["processing_time"] = latency
         response_data["storage_type"] = state_mode
+        response_data["lineage_id"] = lineage_id
+        response_data["pred_frame"] = pred_frame
+        response_data["initialized"] = initialized
         
         # Add detailed metrics correctly structured
         metrics["timings"]["response_prep"] = time.time() - response_start

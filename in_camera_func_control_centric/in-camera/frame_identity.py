@@ -1,9 +1,9 @@
 """Identity rules for a Redis trajectory frame.
 
 A stored frame is accepted only when its camera, frame number, predecessor
-frame, and lineage agree. An initialization is legal only for frame 0 and
-frame 1. Size is not part of the decision: a later frame may be smaller
-when a tracklet retires.
+frame, and lineage agree. An initialization is legal only for logical frame
+0. Every later frame must consume that predecessor. Size is not part of the
+decision: a later frame may be smaller when a tracklet retires.
 """
 
 import uuid
@@ -19,7 +19,7 @@ if not camera or camera == "" or not lineage or lineage == "" then
   return {0, "bad_identity"}
 end
 local frame_n = tonumber(frame)
-if init == "1" and frame_n > 1 then
+if init == "1" and frame_n > 0 then
   return {0, "unexpected_init"}
 end
 local existing = redis.call("GET", KEYS[2])
@@ -33,7 +33,7 @@ if existing then
     return {0, "committed_payload_differs"}
   end
   local old_frame = tonumber(ofr)
-  if oi == "1" and old_frame > 1 and init == "0" and oc == camera and ofr == frame then
+  if oi == "1" and old_frame > 0 and init == "0" and oc == camera and ofr == frame then
     redis.call("SET", KEYS[1], payload)
     redis.call("SET", KEYS[2], ident)
     return {1, "replaced_unexpected_init"}
@@ -48,6 +48,32 @@ return {1, "published"}
 
 def new_lineage():
     return uuid.uuid4().hex
+
+
+def trajectory_action(frame_id, pred_ident, camera_id):
+    """Decide whether this logical frame initializes or continues.
+
+    Frame 0 is the only initialization. A later frame continues the
+    predecessor's lineage. A missing or rejected predecessor is unavailable
+    and must not create another tracker.
+    """
+    frame_id = int(frame_id)
+    if frame_id <= 0:
+        return {"action": "initialize", "pred_frame": -1, "init": True}
+    acceptable, why = predecessor_acceptable(pred_ident, camera_id, frame_id - 1)
+    if not acceptable:
+        return {
+            "action": "unavailable",
+            "pred_frame": frame_id - 1,
+            "reason": why,
+            "init": False,
+        }
+    return {
+        "action": "continue",
+        "lineage": pred_ident["lineage"],
+        "pred_frame": frame_id - 1,
+        "init": False,
+    }
 
 
 def state_key(run_id, camera_id, frame_id):
@@ -106,9 +132,9 @@ def predecessor_acceptable(ident, camera_id, expected_frame):
         return False, "missing_identity"
     if ident["camera"] != camera_id or ident["frame"] != expected_frame:
         return False, "identity_mismatch"
-    if ident["init"] and expected_frame > 1:
+    if ident["init"] and expected_frame > 0:
         return False, "unexpected_init"
-    if expected_frame > 1 and ident["pred_frame"] != expected_frame - 1:
+    if expected_frame > 0 and ident["pred_frame"] != expected_frame - 1:
         return False, "predecessor_version_mismatch"
     if not ident["lineage"]:
         return False, "missing_lineage"
@@ -124,7 +150,7 @@ def publish_state(client, run_id, camera_id, frame_id, payload, pred_frame, line
     A different lineage does not replace a committed identity, except to
     repair an illegal initialization.
     """
-    if init and int(frame_id) > 1:
+    if init and int(frame_id) > 0:
         return False, "unexpected_init"
     if not lineage:
         return False, "bad_identity"

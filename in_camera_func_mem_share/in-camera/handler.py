@@ -17,6 +17,7 @@ import struct
 import posix_ipc  # Add this import at the top
 import requests
 import uuid
+from frame_identity import trajectory_action
 
 # Initialize logging with clear format
 logging.basicConfig(
@@ -937,35 +938,56 @@ def handle(req, context):
         sort_start = time.time()
         
         pred_parsed = parse_ident(retrieval_details.get("predecessor_ident") if retrieval_details else None)
-        predecessor_ok = (
-            pred_parsed is not None
-            and pred_parsed["camera"] == camera_id
-            and pred_parsed["frame"] == frame_id - 1
-            and pred_parsed["lineage"]
-        )
-        if frame_id > 1 and not predecessor_ok:
-            logging.error("predecessor unavailable camera=%s frame=%s", camera_id, frame_id)
+        pred_ident = None
+        if pred_parsed is not None:
+            pred_ident = {
+                "camera": pred_parsed["camera"],
+                "frame": pred_parsed["frame"],
+                "pred_frame": pred_parsed["pred"],
+                "lineage": pred_parsed["lineage"],
+                "init": pred_parsed["init"],
+            }
+        decision = trajectory_action(frame_id, pred_ident, camera_id)
+        if decision["action"] == "unavailable":
+            logging.error(
+                "predecessor unavailable camera=%s frame=%s reason=%s",
+                camera_id, frame_id, decision.get("reason"),
+            )
             return {
                 "statusCode": 400,
                 "body": json.dumps({
                     "error": "predecessor_unavailable",
                     "camera_id": camera_id,
                     "frame_id": frame_id,
+                    "prev_frame_id": frame_id - 1,
+                    "reason": decision.get("reason"),
                     "storage_type": state_mode,
                 }),
             }
-        if predecessor_ok:
-            lineage_id = pred_parsed["lineage"]
-            pred_frame = frame_id - 1
-            initialized = False
-        else:
+        if decision["action"] == "initialize":
             lineage_id = new_lineage()
             pred_frame = -1
             initialized = True
+            current_vt = VehicleTracking()
+        else:
+            if retrieved_vt is None:
+                logging.error("predecessor object missing camera=%s frame=%s", camera_id, frame_id)
+                return {
+                    "statusCode": 400,
+                    "body": json.dumps({
+                        "error": "predecessor_unavailable",
+                        "camera_id": camera_id,
+                        "frame_id": frame_id,
+                        "prev_frame_id": frame_id - 1,
+                        "reason": "missing_object",
+                        "storage_type": state_mode,
+                    }),
+                }
+            lineage_id = decision["lineage"]
+            pred_frame = decision["pred_frame"]
+            initialized = False
+            current_vt = retrieved_vt
         frame_ident = format_ident(camera_id, frame_id, pred_frame, lineage_id, initialized)
-
-        # A missing predecessor does not become a new trajectory after frame 1.
-        current_vt = retrieved_vt if retrieved_vt else vt
 
         # Process bboxes for tracking with specific error handling
         trackers = current_vt.sort_update(bboxes)

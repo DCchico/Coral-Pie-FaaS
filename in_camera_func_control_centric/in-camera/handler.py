@@ -15,9 +15,9 @@ import sys
 import redis
 from frame_identity import (
     new_lineage,
-    predecessor_acceptable,
     publish_state,
     read_predecessor,
+    trajectory_action,
 )
 
 # Initialize logging with clear format
@@ -175,8 +175,8 @@ def get_previous_frame_state(camera_id, current_frame_id, max_wait_seconds=PREDE
 
         prev_frame_id = int(current_frame_id) - 1
 
-        # Frame 0 and frame 1 have no predecessor. Both start empty by design.
-        if prev_frame_id <= 0:
+        # Only logical frame 0 has no predecessor. Frame 1 must read frame 0.
+        if prev_frame_id < 0:
             logging.info(f"No previous state expected for first frame of camera {camera_id}")
             return None, 0, retrieval_metrics, None
 
@@ -462,7 +462,7 @@ def handle(req, context):
         # A missed predecessor must not become a new trajectory. HTTP 400 is
         # forwarded by fecore and is not retried, so this attempt cannot be
         # turned into a second writer. The watchdog is 10s; this returns at 8s.
-        if frame_id > 1 and (retrieval_details.get("timed_out") or pred_ident is None):
+        if frame_id > 0 and (retrieval_details.get("timed_out") or pred_ident is None):
             logging.error(
                 "predecessor_unavailable camera=%s logical_frame=%s prev=%s; not storing",
                 camera_id, frame_id, frame_id - 1,
@@ -478,30 +478,30 @@ def handle(req, context):
                 }),
             }
 
-        if frame_id <= 1:
+        decision = trajectory_action(frame_id, pred_ident, camera_id)
+        if decision["action"] == "unavailable":
+            logging.error(
+                "predecessor rejected camera=%s frame=%s reason=%s; not storing",
+                camera_id, frame_id, decision.get("reason"),
+            )
+            return {
+                "statusCode": 400,
+                "body": json.dumps({
+                    "error": "predecessor_unavailable",
+                    "camera_id": camera_id,
+                    "frame_id": frame_id,
+                    "prev_frame_id": frame_id - 1,
+                    "reason": decision.get("reason"),
+                }),
+            }
+        if decision["action"] == "initialize":
             lineage_id = new_lineage()
             frame_init = True
             pred_frame = -1
         else:
-            acceptable, why = predecessor_acceptable(pred_ident, camera_id, frame_id - 1)
-            if not acceptable:
-                logging.error(
-                    "predecessor rejected camera=%s frame=%s reason=%s; not storing",
-                    camera_id, frame_id, why,
-                )
-                return {
-                    "statusCode": 400,
-                    "body": json.dumps({
-                        "error": "predecessor_unavailable",
-                        "camera_id": camera_id,
-                        "frame_id": frame_id,
-                        "prev_frame_id": frame_id - 1,
-                        "reason": why,
-                    }),
-                }
-            lineage_id = pred_ident["lineage"]
+            lineage_id = decision["lineage"]
             frame_init = False
-            pred_frame = frame_id - 1
+            pred_frame = decision["pred_frame"]
 
         # --- TIMING: Image decoding ---
         decode_start = time.time()
