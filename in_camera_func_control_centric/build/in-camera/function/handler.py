@@ -660,7 +660,9 @@ def handle(req, context):
         response_data["retrieval_metrics"] = retrieval_details
         response_data["store_metrics"] = store_metrics
         response_data["detection_metrics"] = input_data.get("detection_metrics", {})
-        
+        if input_data.get("diagnostic_snapshot"):
+            response_data["tracker_diagnostic"] = tracker_diagnostic(current_vt)
+
         # Return the final response
         response = {
             "statusCode": 200,

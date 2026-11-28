@@ -1166,6 +1166,8 @@ def handle(req, context):
         
         # Also include it at top level for flexibility
         response_data["retrieval_metrics"] = retrieval_details
+        if input_data.get("diagnostic_snapshot"):
+            response_data["tracker_diagnostic"] = tracker_diagnostic(current_vt)
                 # Calculate pre_state_processing (everything before state retrieval)
         pre_state_time = (pre_state_end_time - pre_state_start_time)
         

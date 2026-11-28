@@ -1,4 +1,5 @@
 import logging
+import os
 import numpy as np
 import cv2
 import time
@@ -146,7 +147,11 @@ class Tracklet:
 
 class VehicleTracking:
 
-    def __init__(self, max_age=100, min_hits=1):
+    def __init__(self, max_age=None, min_hits=1):
+        # MAX_AGE is the tracklet lifetime in frames. The load generator sets it
+        # per run. An unset variable keeps the historical mem-share default.
+        if max_age is None:
+            max_age = int(os.environ.get("MAX_AGE", "30"))
         self.max_age = max_age
         self.mot_tracker = Sort(max_age, min_hits)
         self.tracklets = {}
@@ -180,3 +185,55 @@ class VehicleTracking:
         ret = {"entering_vehicles": entering_vehicles,
                "leaving_vehicle": leaving_vehicle}
         return ret
+
+
+def tracker_diagnostic(vt):
+    """Read the tracker after the frame's own update.
+
+    This does not call Sort.update, does not touch Redis or shared memory,
+    and does not consume a predecessor semaphore.
+    """
+    import hashlib
+    trackers = []
+    for trk in list(vt.mot_tracker.trackers):
+        state = np.asarray(trk.kf.x).reshape(-1)
+        cov = np.asarray(trk.kf.P)
+        trackers.append({
+            "id": int(trk.id),
+            "hits": int(trk.hits),
+            "hit_streak": int(trk.hit_streak),
+            "age": int(trk.age),
+            "time_since_update": int(trk.time_since_update),
+            "history_len": len(trk.history),
+            "kalman_x": [float(v) for v in state],
+            "kalman_P": [[float(v) for v in row] for row in cov],
+            "kalman_P_sha256": hashlib.sha256(np.ascontiguousarray(cov).tobytes()).hexdigest(),
+        })
+    tracklets = []
+    for tid in sorted(vt.tracklets):
+        tlet = vt.tracklets[tid]
+        boxes = []
+        for bb in tlet.tracklet:
+            image = np.ascontiguousarray(bb.bbox_image) if bb.bbox_image is not None else np.empty((0,), dtype=np.uint8)
+            raw = image.tobytes()
+            boxes.append({
+                "frameid": int(bb.frameid),
+                "bbox": [float(v) for v in np.asarray(bb.bbox).reshape(-1)[:4]],
+                "image_sha256": hashlib.sha256(raw).hexdigest(),
+                "image_bytes": len(raw),
+            })
+        tracklets.append({
+            "id": int(tlet.id),
+            "start_update": int(getattr(tlet, "start_update", -1)),
+            "last_update": int(getattr(tlet, "last_update", -1)),
+            "history_len": len(tlet.tracklet),
+            "boxes": boxes,
+        })
+    return {
+        "max_age": int(vt.max_age),
+        "mot_max_age": int(vt.mot_tracker.max_age),
+        "frame_count": int(vt.mot_tracker.frame_count),
+        "tracker_count": len(vt.mot_tracker.trackers),
+        "trackers": trackers,
+        "tracklets": tracklets,
+    }
