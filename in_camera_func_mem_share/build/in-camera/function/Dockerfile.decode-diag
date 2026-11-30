@@ -1,0 +1,6 @@
+# Local clock0 tag. Its inspected config Id is
+# sha256:40dc0026ebf0c8f0a1b4ca5a511cc34778868b25b9a4cb35f06d28171283ff0a.
+# A FROM of that bare sha is sent to the registry by BuildKit, so the build
+# names the local tag and refuses a pull.
+FROM docker.io/dcchico/in-camera-mem-share:clock0-328306
+COPY handler.py decode_diag.py /home/app/function/

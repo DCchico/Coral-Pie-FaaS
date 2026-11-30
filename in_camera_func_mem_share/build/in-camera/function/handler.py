@@ -18,6 +18,7 @@ import posix_ipc  # Add this import at the top
 import requests
 import uuid
 from frame_identity import trajectory_action
+import decode_diag
 
 # Initialize logging with clear format
 logging.basicConfig(
@@ -647,6 +648,7 @@ def handle(req, context):
             except (TypeError, ValueError):
                 provider_accept_ns = None
     pre_state_start_time = time.time()
+    _diag = decode_diag.start_prefix()
     
     # Initialize monitoring metrics (will calculate at the end)
     monitoring_metrics = {
@@ -809,13 +811,31 @@ def handle(req, context):
         # --- TIMING: Image decoding (moved up) ---
         decode_start = time.time()
         metrics["timings"]["initialization"] = decode_start - init_start
+        if _diag is not None:
+            _diag.mark_inner_start()
         try:
+            if _diag is not None:
+                _diag_b64 = decode_diag.clocks()
             decoded_image = base64.b64decode(encoded_image)
+            if _diag is not None:
+                _diag.add("base64", _diag_b64)
+            if _diag is not None:
+                _diag_np = decode_diag.clocks()
             nparr = np.frombuffer(decoded_image, np.uint8)
+            if _diag is not None:
+                _diag.add("numpy_view", _diag_np)
+            if _diag is not None:
+                _diag_cv = decode_diag.clocks()
             image = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+            if _diag is not None:
+                _diag.add("imdecode", _diag_cv)
             if image is None:
                 raise ValueError("Failed to decode image")
+            if _diag is not None:
+                _diag_log = decode_diag.clocks()
             logging.info(f"Successfully decoded image, shape: {image.shape}")
+            if _diag is not None:
+                _diag.add("success_log", _diag_log)
         except Exception as e:
             logging.error(f"Error decoding image: {e}")
             return {
@@ -825,9 +845,15 @@ def handle(req, context):
         
         metrics["timings"]["image_decoding"] = time.time() - decode_start
         # metrics["sizes"]["image_kb"] = len(decoded_image) / 1024.0
+        if _diag is not None:
+            _diag.note_inner_wall(metrics["timings"]["image_decoding"])
+            _diag_suffix = decode_diag.clocks()
 
         # Mark end of pre-state processing and start of state handling
         pre_state_end_time = time.time()
+        if _diag is not None:
+            _diag.finish_suffix(_diag_suffix)
+            decode_diag.record(_diag, camera_id, frame_id, encoded_image, decoded_image, image)
         state_handling_start = time.time()
 
 
