@@ -847,13 +847,12 @@ def handle(req, context):
         # metrics["sizes"]["image_kb"] = len(decoded_image) / 1024.0
         if _diag is not None:
             _diag.note_inner_wall(metrics["timings"]["image_decoding"])
-            _diag_suffix = decode_diag.clocks()
 
         # Mark end of pre-state processing and start of state handling
         pre_state_end_time = time.time()
         if _diag is not None:
-            _diag.finish_suffix(_diag_suffix)
-            decode_diag.record(_diag, camera_id, frame_id, encoded_image, decoded_image, image)
+            _diag.finish_suffix()
+            decode_diag.enqueue(_diag, camera_id, frame_id, encoded_image, decoded_image, image)
         state_handling_start = time.time()
 
 
@@ -1274,6 +1273,7 @@ def handle(req, context):
         }
     
     finally:
+        decode_diag.flush()
         # Add this to the end of handle() function, just before returning the response
         def cleanup_shared_memory():
             """Clean up shared memory when service is shutting down"""

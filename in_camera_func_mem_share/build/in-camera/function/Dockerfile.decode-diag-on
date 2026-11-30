@@ -1,0 +1,4 @@
+# Enabled variant. The off-default decode-diag tag is the local base and is not retagged.
+FROM docker.io/dcchico/in-camera-mem-share:decode-diag-328306
+COPY handler.py decode_diag.py /home/app/function/
+ENV DECODE_DIAG=1
